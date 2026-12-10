@@ -1,0 +1,5 @@
+Server,Action,Hold,Stage,IP,Notes
+FILESRV01,Upgrade,No,Not started,,Pilot server
+FILESRV02,Upgrade,Yes,On Hold,,Waiting on app owner
+APPSRV01,Decom,No,Not started,,
+LICSRV01,Decom (last),Yes,On Hold,,Other servers depend on it

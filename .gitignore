@@ -1,0 +1,8 @@
+# Your environment - never commit these
+src/servers.csv
+src/settings.json
+src/Output/
+Output/
+servers.csv
+settings.json
+*.log
