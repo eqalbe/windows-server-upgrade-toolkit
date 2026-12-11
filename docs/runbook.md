@@ -1,6 +1,6 @@
 # Runbook: In-place upgrade of a Windows Server 2016 file server to 2022 (Nutanix AHV)
 
-This runbook comes from upgrading a production file server: about 26 shares, DFS namespaces, and roughly 80 connected users. It covers what the checklist says and what actually happened.
+This runbook comes from upgrading production file servers: the pilot had about 26 shares, DFS namespaces and roughly 80 connected users; the second had 15 shares, roaming profiles and 24/7 residential users. It covers what the checklist says and what actually happened.
 
 Server names, IPs and keys are generic placeholders.
 
@@ -68,6 +68,11 @@ My account could revert but not clone, and **Revert overwrites the live VM**, so
 
 ## 3. Upgrade window (after hours)
 
+### Lesson: "after hours" isn't the same for every server
+On the second server, **Who's Connected** at 10 PM showed 165 user sessions and 95 open documents, many with `~$` lock files, which means actively edited. It served 24/7 residential programs. For servers like that, announce the window 24 to 48 hours ahead, and run **Who's Connected** at a few times of day to find the quietest point.
+
+The open-document list includes file names, which can contain client or patient information. Keep the `Output` folder private.
+
 1. **Who's Connected.** Warn anyone with documents open. Idle mapped drives are fine.
 2. Take a **fresh recovery point** right before you start.
 3. **Remove VMware Tools:**
@@ -76,6 +81,8 @@ My account could revert but not clone, and **Revert overwrites the live VM**, so
    echo %errorlevel%
    ```
    `3010` means it was removed and needs a restart. Restart, then run **Pre-Check** again.
+
+   **Lesson: a pending update can fail on this restart.** On the second server, a cumulative update had been waiting for a restart for almost 4 weeks. On this restart it failed (0x800F0922) and rolled back ("We couldn't complete the updates, undoing changes"). That took about 30 minutes, but the server came back clean with no pending reboot, and the 2022 upgrade went ahead. Don't reset the VM during the rollback. 0x800F0922 often means the System Reserved partition is too full, so watch for partition warnings from 2022 Setup.
 4. Attach the Server 2022 ISO (Prism: VM → Update → CD-ROM → Clone from Image).
 5. Run `setup.exe` **from inside Windows**:
    - Updates: *Not right now*
@@ -102,17 +109,29 @@ Expected, harmless differences:
 - **The ISATAP adapter disappears.** Newer Windows removed it.
 - **The ISO shows up as a volume** until you eject it.
 
-### Lesson: DFS Namespace didn't start on first boot
-The Post-Upgrade Check listed **DFS Namespace** under stopped auto-start services. The server hosted 9 domain-based namespaces. The System log showed it failed during the upgrade's own final restarts, because the Workstation service it depends on wasn't ready yet:
+### Lesson: DFS Namespace didn't start on first boot (both servers)
+The Post-Upgrade Check listed **DFS Namespace** under stopped auto-start services on **both** upgraded servers. They hosted 9 and 7 domain-based namespaces, including one used for roaming profiles. The System log showed it failed during the upgrade's own final restarts, because the Workstation service it depends on wasn't ready yet:
 
 ```
 7001  The Dfs service depends on the LanmanWorkstation service which failed to start...
 ```
 
-The service configuration was correct. It was a one-time problem during the upgrade. The fix was to start it, then **do a clean restart to prove it comes up on its own**:
+The service configuration was correct. It was a one-time problem during the upgrade's own final restarts. **Treat this as a standard post-upgrade step:**
+
+```powershell
+Invoke-Command -ComputerName FILESRV01 -ScriptBlock { Start-Service Dfs }
+```
+
+Then **do a clean restart to prove it comes up on its own**:
 
 ```powershell
 Get-Service LanmanWorkstation, LanmanServer, Dfs, DFSR, Netlogon
+```
+
+To see whether a server hosts namespaces:
+
+```powershell
+Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Dfs\Roots' -Recurse | Select-Object -ExpandProperty PSChildName
 ```
 
 ### Lesson: activation, KMS vs MAK
@@ -129,12 +148,21 @@ cscript //nologo %windir%\system32\slmgr.vbs /dlv
 ```
 Run `/ipk` **on its own line**. A MAK activates automatically, so running `/ato` straight after can return `0xC004E028` (activation already in progress), which is harmless.
 
-**For the next servers, enter the 2022 MAK during setup.**
+**Setup didn't keep the MAK.** On the second server the MAK was entered during setup, but after the upgrade `slmgr /dlv` still showed the generic KMS client key. **Plan on running `slmgr /ipk <MAK>` after every upgrade**, then confirm `VOLUME_MAK` and `Licensed` with `/dlv`.
 
 ### Firewall
 The Post-Upgrade Check reported the firewall off on all profiles. Before changing it, compare with servers that weren't upgraded. In-place upgrades keep firewall settings, and turning it on during a change window can block SMB or DFS.
 
 ---
+
+## Post-upgrade checklist (quick reference)
+
+1. **Post-Upgrade Check**
+2. If DFS Namespace is stopped: start it
+3. `slmgr /ipk <MAK>` → `slmgr /dlv` shows Licensed
+4. Clean restart → DFS, Workstation, Server and Netlogon all start on their own, no Service Control Manager errors
+5. **Export Config**, then diff shares, share permissions, NTFS permissions and IP against the pre-upgrade export
+6. Eject the ISO, test a share from a client, test scanning to the scan folders
 
 ## 5. Close out
 
