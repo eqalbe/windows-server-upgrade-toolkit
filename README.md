@@ -4,7 +4,7 @@ A PowerShell desktop app for running a Windows Server end-of-life project across
 
 Built while upgrading Windows Server 2016 file servers to 2022 on Nutanix AHV ahead of the January 2027 end-of-support date.
 
-> **Every check is read-only.** The app reads from the servers over WinRM and never changes them.
+> **Checks are read-only.** The amber **Action** buttons are the only ones that change a server, and each one asks for confirmation first.
 
 ## Why
 
@@ -22,7 +22,13 @@ An end-of-life project means running the same checklist on every server: disk sp
 | **Post-Upgrade Check** | Target OS, activation, domain trust, DNS, time source, RDP, firewall, agents, stopped services, errors since boot |
 | **Decom Pre-Check** | AD object, DNS A/PTR records, ping, active SMB clients, open files, CA role, scheduled tasks |
 | **Closeout Verify** | Confirms the AD object and DNS records are gone and the server no longer answers |
-| **Report** | HTML status page with progress cards and the latest result for every server |
+| **Top Errors** | The noisiest event-log sources over 7 days (finds leftover agents that are failing) |
+| **Restore Compare** | After attaching a Nutanix SSR snapshot disk: compares its folder list with the live drive and hash-checks sample documents |
+| **Boot Check** | After a restart: Workstation, Server, Netlogon and DFS services, startup errors, DFS namespaces, shares, pending reboot |
+| **Compare Config** | Diffs the first and latest Export Config: shares, share and NTFS permissions, IP, volumes, DNS |
+| **Actions** (amber, ask before running) | **Remove VMware Tools**, **Restart + Verify** (shows open documents, waits for the server, then runs Boot Check), **Start DFS**, **Activate (MAK)** |
+| **Report** | HTML status page with progress cards, the latest result for every server, and last activity |
+| **Autosave and history** | Every edit saves automatically; every result goes to `Output\history.csv` and the Last Activity column; the Stage moves forward automatically |
 | **Sign in** | Run checks as a different account, such as a service account, without restarting the app |
 
 Results are color-coded (PASS / WARN / FAIL / UNREACHABLE) and every run is saved as a CSV in `Output\`.
@@ -56,18 +62,17 @@ On first run the app creates `settings.json` and `servers.csv` next to the scrip
     "SourceOS": "2016",
     "TargetOS": "2022",
     "MinFreeGB": 40,
-    "EndOfSupport": "2027-01-12"
+    "EndOfSupport": "2027-01-12",
+    "ShowOpenFileNames": false
 }
 ```
 
 ## Suggested workflow
 
-1. **Pre-Check**, then **Leftover Software**, on every server. Fix what fails.
-2. **Deep Health** and **Export Config** on the pilot server.
-3. Take a recovery point and **test that it restores** (see the [runbook](docs/runbook.md)).
-4. Window: **Who's Connected** → recovery point → remove leftovers → restart → **Pre-Check** → in-place upgrade.
-5. **Post-Upgrade Check**, **Export Config** again, and diff it against the first export.
-6. **Report** to share status.
+1. **Before:** Pre-Check → Leftover Software → Deep Health → Top Errors → Export Config → recovery point and SSR attach → **Restore Compare**
+2. **Window:** Who's Connected → recovery point → **Remove VMware Tools** → **Restart + Verify** → in-place upgrade from the ISO
+3. **After:** Post-Upgrade Check → **Start DFS** (if stopped) → **Activate (MAK)** → **Restart + Verify** → Export Config → **Compare Config**
+4. **Report** to share status
 
 The full process, with the problems found on the pilot server and how they were solved, is in **[docs/runbook.md](docs/runbook.md)**.
 

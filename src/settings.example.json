@@ -3,5 +3,6 @@
     "SourceOS":  "2016",
     "TargetOS":  "2022",
     "MinFreeGB":  40,
-    "EndOfSupport":  "2027-01-12"
+    "EndOfSupport":  "2027-01-12",
+    "ShowOpenFileNames":  false
 }

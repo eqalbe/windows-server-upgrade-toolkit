@@ -15,7 +15,7 @@
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$AppVersion = '2.1'
+$AppVersion = '2.2'
 $Root = $PSScriptRoot
 if (-not $Root) { $Root = (Get-Location).Path }
 $OutRoot      = Join-Path $Root 'Output'
@@ -30,6 +30,7 @@ $Defaults = [ordered]@{
     TargetOS     = '2022'
     MinFreeGB    = 40
     EndOfSupport = '2027-01-12'
+    ShowOpenFileNames = $false
 }
 if (-not (Test-Path $SettingsFile)) { [pscustomobject]$Defaults | ConvertTo-Json | Set-Content $SettingsFile -Encoding UTF8 }
 try { $Cfg = Get-Content $SettingsFile -Raw | ConvertFrom-Json } catch { $Cfg = [pscustomobject]$Defaults }
@@ -362,6 +363,7 @@ $LB_DecomClose = {
 
 # ---- 7. Who's connected (before a window)
 $SB_Sessions = {
+    param($ShowNames = $false)
     $sess  = @(Get-SmbSession -ErrorAction SilentlyContinue)
     $users = @($sess | Where-Object { $_.ClientUserName -notlike '*$' })
     $docs  = @(Get-SmbOpenFile -ErrorAction SilentlyContinue |
@@ -373,7 +375,8 @@ $SB_Sessions = {
         Sessions     = $sess.Count
         UserSessions = $users.Count
         OpenDocs     = $docs.Count
-        DocsOpenBy   = ($docs | ForEach-Object { "$($_.ClientUserName.Split('\')[-1]): $(Split-Path $_.Path -Leaf)" }) -join '; '
+        DocsOpenBy   = $(if ($ShowNames) { ($docs | ForEach-Object { "$($_.ClientUserName.Split('\')[-1]): $(Split-Path $_.Path -Leaf)" }) -join '; ' }
+                         else { ($docs | Group-Object { $_.ClientUserName.Split('\')[-1] } | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) ($($_.Count))" }) -join '; ' })
     }
 }
 
@@ -405,6 +408,185 @@ $SB_Leftovers = {
         SymantecTasks = $symTask
         NGT           = $(if ($ngt) { $ngt.DisplayVersion } else { 'Missing' })
         VirtIO        = $(if ($virtio) { $virtio.DisplayVersion } else { 'Missing' })
+    }
+}
+
+# ---- 9. Boot check (after any restart)
+$SB_BootCheck = {
+    $fail = New-Object System.Collections.Generic.List[string]
+    $warn = New-Object System.Collections.Generic.List[string]
+    $os   = Get-CimInstance Win32_OperatingSystem
+    $boot = $os.LastBootUpTime
+    $svc  = foreach ($n in 'LanmanWorkstation','LanmanServer','Netlogon','Dfs','DFSR') { Get-Service $n -ErrorAction SilentlyContinue }
+    $down = @($svc | Where-Object { $_.StartType -eq 'Automatic' -and $_.Status -ne 'Running' })
+    $scm  = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Service Control Manager'; Level=2; StartTime=$boot} -ErrorAction SilentlyContinue)
+    $pending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+               (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+    $ns = @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Dfs\Roots\domainV2','HKLM:\SOFTWARE\Microsoft\Dfs\Roots\Standalone' -ErrorAction SilentlyContinue)
+    foreach ($d in $down) { $fail.Add("$($d.Name) not running") }
+    if ($scm.Count) { $warn.Add("$($scm.Count) service startup error(s) since boot") }
+    if ($pending)   { $warn.Add('Pending reboot') }
+    [pscustomobject]@{
+        Server        = $env:COMPUTERNAME
+        Result        = $(if ($fail.Count) { 'FAIL' } elseif ($warn.Count) { 'WARN' } else { 'PASS' })
+        Issues        = (@($fail) + @($warn)) -join '; '
+        OS            = $os.Caption
+        LastBoot      = $boot
+        Services      = ($svc | ForEach-Object { "$($_.Name)=$($_.Status)" }) -join '; '
+        StartupErrors = $scm.Count
+        FirstError    = $(if ($scm.Count) { (($scm | Select-Object -Last 1).Message -split "`n")[0] } else { '' })
+        Namespaces    = $ns.Count
+        Shares        = @(Get-SmbShare | Where-Object { $_.Name -notmatch '\$$' }).Count
+        PendingReboot = $pending
+    }
+}
+
+# ---- 10. Top event-log errors
+$SB_TopErrors = {
+    $since = (Get-Date).AddDays(-7)
+    $top = {
+        param($log)
+        @(Get-WinEvent -FilterHashtable @{LogName=$log; Level=1,2; StartTime=$since} -ErrorAction SilentlyContinue |
+          Group-Object ProviderName | Sort-Object Count -Descending)
+    }
+    $app = & $top 'Application'; $sys = & $top 'System'
+    $noisy = @(@($app) + @($sys) | Where-Object { $_.Count -ge 500 })
+    [pscustomobject]@{
+        Server      = $env:COMPUTERNAME
+        Result      = $(if ($noisy.Count) { 'REVIEW' } else { 'PASS' })
+        Issues      = ($noisy | ForEach-Object { "$($_.Name): $($_.Count) errors in 7 days" }) -join '; '
+        AppErrors7d = ($app | Measure-Object Count -Sum).Sum
+        TopApp      = ($app | Select-Object -First 3 | ForEach-Object { "$($_.Name) ($($_.Count))" }) -join '; '
+        SysErrors7d = ($sys | Measure-Object Count -Sum).Sum
+        TopSystem   = ($sys | Select-Object -First 3 | ForEach-Object { "$($_.Name) ($($_.Count))" }) -join '; '
+    }
+}
+
+# ---- 11. Restore compare (snapshot disks attached with Nutanix SSR vs live drives)
+$SB_RestoreCompare = {
+    param([string]$Pairs)
+    foreach ($pair in ($Pairs -split '[,;\s]+' | Where-Object { $_ -match '=' })) {
+        $snap, $live = $pair.Split('=') | ForEach-Object { $_.Trim().TrimEnd(':').ToUpper().Substring(0,1) }
+        $issues = New-Object System.Collections.Generic.List[string]
+        if (-not (Test-Path "$($snap):\")) {
+            [pscustomobject]@{ Server = $env:COMPUTERNAME; Result = 'FAIL'; Issues = "Drive $($snap): not found - attach the snapshot disk first"; Pair = "$($snap): vs $($live):" }
+            continue
+        }
+        $a = @(Get-ChildItem "$($snap):\" -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+        $b = @(Get-ChildItem "$($live):\" -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+        $diff = if ($a.Count -and $b.Count) { @(Compare-Object $a $b).Count } else { [math]::Abs($a.Count - $b.Count) }
+        if ($diff) { $issues.Add("$diff top-level difference(s)") }
+        $files = @(Get-ChildItem "$($snap):\" -Recurse -File -Depth 3 -ErrorAction SilentlyContinue |
+                   Where-Object { $_.Length -gt 10KB -and $_.Length -lt 20MB -and $_.Extension -match '\.(docx|xlsx|pdf|doc|xls)$' } |
+                   Select-Object -First 5)
+        $match = 0
+        foreach ($f in $files) {
+            $lf = $f.FullName -replace "^$($snap):", "$($live):"
+            if ((Get-FileHash $f.FullName).Hash -eq (Get-FileHash $lf -ErrorAction SilentlyContinue).Hash) { $match++ }
+        }
+        if (-not $files.Count) { $issues.Add('No sample documents found to hash') }
+        elseif ($match -lt $files.Count) { $issues.Add("$($files.Count - $match) of $($files.Count) sample files differ (may be edited since the snapshot)") }
+        [pscustomobject]@{
+            Server       = $env:COMPUTERNAME
+            Result       = $(if ($diff -or ($files.Count -and $match -eq 0)) { 'FAIL' } elseif ($issues.Count) { 'WARN' } else { 'PASS' })
+            Issues       = $issues -join '; '
+            Pair         = "$($snap): (snapshot) vs $($live): (live)"
+            SnapItems    = $a.Count
+            LiveItems    = $b.Count
+            FilesHashed  = $files.Count
+            FilesMatch   = $match
+        }
+    }
+}
+
+# ================================================================= ACTIONS (these change the server)
+# ---- Remove VMware Tools (no restart)
+$SB_RemoveVMwareTools = {
+    $e = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+         Where-Object { $_.DisplayName -match '^VMware Tools' } | Select-Object -First 1
+    if (-not $e) { return [pscustomobject]@{ Server = $env:COMPUTERNAME; Result = 'PASS'; Issues = 'VMware Tools is not installed'; ExitCode = '' } }
+    New-Item C:\Temp -ItemType Directory -Force | Out-Null
+    $log = 'C:\Temp\vmtools_uninstall.log'
+    $p = Start-Process msiexec.exe -ArgumentList "/x $($e.PSChildName) /qn /norestart /l*v $log" -Wait -PassThru
+    $ec = $p.ExitCode
+    $why = ''
+    if ($ec -notin 0, 3010) {
+        $hit = Select-String -Path $log -Pattern 'Return value 3' -Context 6,0 -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($hit) { $why = ($hit.Context.PreContext | ForEach-Object { $_.Trim() }) -join ' | ' }
+    }
+    [pscustomobject]@{
+        Server   = $env:COMPUTERNAME
+        Result   = $(if ($ec -in 0, 3010) { 'PASS' } else { 'FAIL' })
+        Issues   = $(switch ($ec) { 0 { 'Removed' } 3010 { 'Removed - restart needed' } default { "msiexec exit $ec. See $log. $why" } })
+        Version  = $e.DisplayVersion
+        ExitCode = $ec
+    }
+}
+
+# ---- Start DFS services that should be running
+$SB_StartDfs = {
+    $out = foreach ($n in 'Dfs','DFSR') {
+        $s = Get-Service $n -ErrorAction SilentlyContinue
+        if (-not $s) { continue }
+        if ($s.StartType -eq 'Automatic' -and $s.Status -ne 'Running') {
+            try { Start-Service $n -ErrorAction Stop; Start-Sleep 5 } catch { }
+            $s = Get-Service $n
+        }
+        $s
+    }
+    $bad = @($out | Where-Object { $_.StartType -eq 'Automatic' -and $_.Status -ne 'Running' })
+    [pscustomobject]@{
+        Server     = $env:COMPUTERNAME
+        Result     = $(if (-not $out) { 'PASS' } elseif ($bad.Count) { 'FAIL' } else { 'PASS' })
+        Issues     = $(if (-not $out) { 'DFS not installed' } elseif ($bad.Count) { "Could not start: $(($bad.Name) -join ', ')" } else { '' })
+        Services   = ($out | ForEach-Object { "$($_.Name)=$($_.Status)" }) -join '; '
+        Namespaces = @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Dfs\Roots\domainV2','HKLM:\SOFTWARE\Microsoft\Dfs\Roots\Standalone' -ErrorAction SilentlyContinue).Count
+    }
+}
+
+# ---- Activate with a MAK
+$SB_ActivateMak = {
+    param([string]$Key)
+    $slmgr = "$env:windir\System32\slmgr.vbs"
+    $dlvInfo = {
+        $d = & cscript.exe //nologo $slmgr /dlv
+        [pscustomobject]@{
+            Channel = (($d -match '^Description') -replace '.*, ','') -join ''
+            Partial = (($d -match '^Partial Product Key') -replace '.*: ','') -join ''
+            Status  = (($d -match '^License Status') -replace '.*: ','') -join ''
+        }
+    }
+    $ipk = ((& cscript.exe //nologo $slmgr /ipk $Key) -join ' ').Trim()
+    Start-Sleep 15
+    $i = & $dlvInfo
+    $ato = ''
+    if ($i.Status -ne 'Licensed') { $ato = ((& cscript.exe //nologo $slmgr /ato) -join ' ').Trim(); Start-Sleep 10; $i = & $dlvInfo }
+    [pscustomobject]@{
+        Server     = $env:COMPUTERNAME
+        Result     = $(if ($i.Status -eq 'Licensed') { 'PASS' } else { 'FAIL' })
+        Issues     = $(if ($i.Status -eq 'Licensed') { '' } else { "$ipk $ato".Trim() })
+        Channel    = $i.Channel
+        PartialKey = $i.Partial
+        Status     = $i.Status
+    }
+}
+
+# ---- Restart and wait, then Boot Check (runs locally)
+$LB_Restart = {
+    param([string[]]$List, [string]$CheckText, [pscredential]$Cred)
+    $cs = @{}; if ($Cred) { $cs.Credential = $Cred }
+    $start = Get-Date
+    $err = ''
+    try { Restart-Computer -ComputerName $List -Force -Wait -For PowerShell -Timeout 3600 -Delay 10 @cs -ErrorAction Stop }
+    catch { $err = $_.Exception.Message }
+    Start-Sleep 60
+    $mins = [math]::Round(((Get-Date) - $start).TotalMinutes, 1)
+    $res = @(Invoke-Command -ComputerName $List -ScriptBlock ([scriptblock]::Create($CheckText)) @cs -ErrorAction SilentlyContinue)
+    foreach ($s in $List) {
+        $r = $res | Where-Object { $_.PSComputerName -eq $s } | Select-Object -First 1
+        if ($r) { $r | Add-Member -NotePropertyName RestartMinutes -NotePropertyValue $mins -PassThru }
+        else { [pscustomobject]@{ Server = $s; Result = 'FAIL'; Issues = "Not back after $mins min. $err".Trim(); RestartMinutes = $mins } }
     }
 }
 
@@ -457,6 +639,7 @@ function New-Report {
     $checks = [ordered]@{
         'Pre-Check' = 'Pre_Check'; 'Deep Health' = 'Deep_Health'; 'Leftover Software' = 'Leftover_Software'
         "Who's Connected" = 'Who_s_Connected'; 'Post-Upgrade Check' = 'Post_Upgrade_Check'
+        'Boot Check' = 'Boot_Check'; 'Compare Config' = 'Compare_Config'; 'Activate (MAK)' = 'Activate_MAK_'
         'Decom Pre-Check' = 'Decom_Pre_Check'; 'Decom Closeout Verify' = 'Decom_Closeout_Verify'
     }
     $latest = [ordered]@{}
@@ -488,14 +671,14 @@ function New-Report {
     $cards += & $card 'Decoms closed out' "$(@($dc | Where-Object { $_.Stage -in 'Closed out','Done' }).Count) / $($dc.Count)" 'VM retained powered off'
     $cards += & $card 'Days to end of support' $days (([datetime]$Cfg.EndOfSupport).ToString('MMM d, yyyy'))
 
-    $cols = 'Pre-Check','Deep Health','Leftover Software','Post-Upgrade Check','Decom Pre-Check','Decom Closeout Verify'
+    $cols = 'Pre-Check','Deep Health','Leftover Software','Post-Upgrade Check','Activate (MAK)','Boot Check','Compare Config','Decom Pre-Check','Decom Closeout Verify'
     $head = ($cols | ForEach-Object { "<th>$_</th>" }) -join ''
     $body = foreach ($s in $sv) {
         $cells = foreach ($c in $cols) {
             $r = $null; if ($latest.Contains($c)) { $r = ($latest[$c].Rows | Where-Object Server -eq $s.Server | Select-Object -First 1).Result }
             "<td>$(Badge $r)</td>"
         }
-        "<tr><td class='srv'>$(Enc $s.Server)</td><td>$(Enc $s.Action)</td><td><span class='b $(StageClass $s.Stage)'>$(Enc $s.Stage)</span></td>$($cells -join '')<td class='notes'>$(Enc $s.Notes)</td></tr>"
+        "<tr><td class='srv'>$(Enc $s.Server)</td><td>$(Enc $s.Action)</td><td><span class='b $(StageClass $s.Stage)'>$(Enc $s.Stage)</span></td>$($cells -join '')<td class='notes'>$(Enc $s.LastActivity)</td><td class='notes'>$(Enc $s.Notes)</td></tr>"
     }
     $details = foreach ($k in $latest.Keys) {
         $L = $latest[$k]
@@ -524,7 +707,7 @@ footer{padding:0 32px 24px;font-size:11px;color:#6b7785}
 <header><h1>$($Cfg.OrgName) - Windows Server $($Cfg.SourceOS) Upgrade &amp; Decommission</h1>
 <p>Status report generated $(Get-Date -Format 'MMMM d, yyyy h:mm tt') by $env:USERNAME</p></header>
 <main><div class='cards'>$cards</div>
-<h2>Servers</h2><table><tr><th>Server</th><th>Action</th><th>Stage</th>$head<th>Notes</th></tr>$($body -join '')</table>
+<h2>Servers</h2><table><tr><th>Server</th><th>Action</th><th>Stage</th>$head<th>Last activity</th><th>Notes</th></tr>$($body -join '')</table>
 <h2>Latest check results</h2>$($details -join '')</main>
 <footer>Generated by Windows Server Upgrade &amp; Decommission Toolkit v$AppVersion. All checks are read-only.</footer>
 </body></html>
@@ -543,7 +726,7 @@ function Refresh-ServerGrid {
         $stage  = if ($s.Stage)  { $s.Stage }  else { 'Not started' }
         $action = if ($s.Action) { $s.Action } else { 'Upgrade' }
         $hold   = if ($s.Hold -eq 'Yes') { 'Yes' } else { 'No' }
-        [void]$grid.Rows.Add($false, $s.Server, $action, $hold, $stage, $s.IP, $s.Notes)
+        [void]$grid.Rows.Add($false, $s.Server, $action, $hold, $stage, $s.IP, $s.LastActivity, $s.Notes)
     }
     Update-Summary
 }
@@ -557,6 +740,7 @@ function Sync-FromGrid {
             Hold   = [string]$row.Cells['Hold'].Value
             Stage  = [string]$row.Cells['Stage'].Value
             IP     = [string]$row.Cells['IP'].Value
+            LastActivity = [string]$row.Cells['LastActivity'].Value
             Notes  = [string]$row.Cells['Notes'].Value
         }
     }
@@ -567,6 +751,67 @@ function Save-Servers {
     Sync-FromGrid
     $script:Servers | Export-Csv $ServerFile -NoTypeInformation -Encoding UTF8
     Update-Summary
+}
+
+$script:Dirty = $false
+$HistoryFile = Join-Path $OutRoot 'history.csv'
+function Record-Results($rows, [string]$name) {
+    $now = Get-Date
+    $runAs = if ($script:Cred) { $script:Cred.UserName } else { "$env:USERDOMAIN\$env:USERNAME" }
+    foreach ($r in @($rows | Where-Object { $_ -and $_.Server })) {
+        [pscustomobject]@{ Time = $now.ToString('yyyy-MM-dd HH:mm:ss'); Server = $r.Server; Task = $name; Result = $r.Result; Issues = $r.Issues; RunAs = $runAs } |
+            Export-Csv $HistoryFile -Append -NoTypeInformation
+        foreach ($row in $grid.Rows) {
+            if ([string]$row.Cells['Server'].Value -ne [string]$r.Server) { continue }
+            $row.Cells['LastActivity'].Value = "$($name): $($r.Result) $($now.ToString('MM/dd HH:mm'))"
+            $stage = [string]$row.Cells['Stage'].Value
+            $new = $null
+            if ($name -eq 'Pre-Check' -and $r.Result -in 'PASS','WARN' -and $stage -eq 'Not started') { $new = 'Pre-check' }
+            if ($name -eq 'Post-Upgrade Check' -and [string]$r.OS -match $Cfg.TargetOS -and
+                $stage -in 'Not started','Pre-check','Ready (Go)','No-Go','Upgrading') { $new = 'Monitoring (72h)' }
+            if ($name -eq 'Decom Closeout Verify' -and $r.Result -eq 'PASS') { $new = 'Closed out' }
+            if ($new) { $row.Cells['Stage'].Value = $new; Write-Log "$($r.Server): Stage set to '$new'" }
+        }
+    }
+    $script:Dirty = $true
+}
+
+function Compare-ConfigSnapshots([string[]]$Servers) {
+    $spec = [ordered]@{
+        Shares = 'Name','Path'; ShareAccess = 'Name','AccountName','Right'; NTFS = 'Share','Identity','Rights','Type'
+        IP = 'IPAddress','PrefixLength'; Volumes = 'DriveLetter','FileSystemLabel'; DNS = 'InterfaceAlias','DnsServers'
+    }
+    $critical = 'Shares','ShareAccess','NTFS','IP'
+    foreach ($s in $Servers) {
+        $dirs = @(Get-ChildItem (Join-Path $OutRoot 'Config') -Directory -Filter "$($s)_*" -ErrorAction SilentlyContinue | Sort-Object Name)
+        if ($dirs.Count -lt 2) {
+            [pscustomobject]@{ Server = $s; Result = 'WARN'; Issues = "Need two Export Config runs (before and after) - found $($dirs.Count)" }
+            continue
+        }
+        $o = [ordered]@{ Server = $s; Result = ''; Issues = ''; Before = $dirs[0].Name; After = $dirs[-1].Name }
+        $fail = @(); $warn = @()
+        foreach ($k in $spec.Keys) {
+            $load = {
+                param($dir)
+                $f = Join-Path $dir "$k.csv"
+                $rows = @(if (Test-Path $f) { Import-Csv $f })
+                if ($k -eq 'Volumes') { $rows = @($rows | Where-Object { $_.FileSystem -notin 'UDF','CDFS' -and [double]$_.SizeGB -gt 0 }) }
+                if ($k -eq 'DNS')     { $rows = @($rows | Where-Object { $_.InterfaceAlias -notlike 'isatap*' }) }
+                ,$rows
+            }
+            $b = & $load $dirs[0].FullName; $a = & $load $dirs[-1].FullName
+            $n = if ($b.Count -and $a.Count) { @(Compare-Object $b $a -Property $spec[$k]).Count } else { [math]::Abs($b.Count - $a.Count) }
+            $o[$k] = "$($b.Count) -> $($a.Count)$(if ($n) { " ($n diff)" })"
+            if ($n) { if ($k -in $critical) { $fail += "$($k): $n difference(s)" } else { $warn += "$($k): $n difference(s)" } }
+        }
+        $o.Result = if ($fail.Count) { 'FAIL' } elseif ($warn.Count) { 'WARN' } else { 'PASS' }
+        $o.Issues = (@($fail) + @($warn)) -join '; '
+        [pscustomobject]$o
+    }
+}
+
+function Confirm-Change([string]$Title, [string]$Text) {
+    ([Windows.Forms.MessageBox]::Show($Text, $Title, 'YesNo', 'Warning')) -eq 'Yes'
 }
 
 function Get-SelectedServers {
@@ -661,24 +906,40 @@ New-Sep 'Servers:'
 $btnAdd = New-Btn 'Add servers' 95; $btnRemove = New-Btn 'Remove' 70
 New-Sep 'Select:'
 $btnAll = New-Btn 'All' 50; $btnNone = New-Btn 'None' 55; $btnUp = New-Btn 'Upgrade' 70; $btnDec = New-Btn 'Decom' 65
-New-Sep 'Upgrade:'
-$btnPre    = New-Btn '1. Pre-Check'
-$btnDeep   = New-Btn '2. Deep Health (slow)' 150
-$btnCfg    = New-Btn '3. Export Config'
-$btnPost   = New-Btn '4. Post-Upgrade Check' 150
+function New-ActBtn($text, $w = 130) {
+    $b = New-Btn $text $w
+    $b.BackColor = [Drawing.Color]::FromArgb(255,236,200); $b.FlatStyle = 'Flat'
+    $b.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(214,160,60)
+    $tip.SetToolTip($b, 'Makes changes on the server - asks before running')
+    $b
+}
+$tip = New-Object Windows.Forms.ToolTip
+New-Sep 'Before:'
+$btnPre     = New-Btn 'Pre-Check' 90
+$btnLeft    = New-Btn 'Leftover Software'
+$btnDeep    = New-Btn 'Deep Health (slow)'
+$btnTop     = New-Btn 'Top Errors' 90
+$btnCfg     = New-Btn 'Export Config' 110
+$btnRestore = New-Btn 'Restore Compare' 120
 New-Sep 'Window:'
-$btnConn   = New-Btn "Who's Connected"
-$btnLeft   = New-Btn 'Leftover Software'
+$btnConn    = New-Btn "Who's Connected"
+$btnVmw     = New-ActBtn 'Remove VMware Tools' 150
+$btnRestart = New-ActBtn 'Restart + Verify'
+New-Sep 'After:'
+$btnPost    = New-Btn 'Post-Upgrade Check'
+$btnDfs     = New-ActBtn 'Start DFS' 90
+$btnMak     = New-ActBtn 'Activate (MAK)' 115
+$btnBoot    = New-Btn 'Boot Check' 95
+$btnCompare = New-Btn 'Compare Config' 120
 New-Sep 'Decom:'
 $btnDPre   = New-Btn 'Decom Pre-Check'
 $btnDClose = New-Btn 'Closeout Verify'
 New-Sep ' '
 $btnStop   = New-Btn 'Stop' 60
-$btnSave   = New-Btn 'Save' 60
 $btnOpen   = New-Btn 'Open Output' 100
 $btnReport = New-Btn 'Report' 80
 $btnReport.BackColor = [Drawing.Color]::FromArgb(31,56,100); $btnReport.ForeColor = [Drawing.Color]::White
-$taskButtons = @($btnPre,$btnDeep,$btnCfg,$btnPost,$btnConn,$btnLeft,$btnDPre,$btnDClose)
+$taskButtons = @($btnPre,$btnLeft,$btnDeep,$btnTop,$btnCfg,$btnRestore,$btnConn,$btnVmw,$btnRestart,$btnPost,$btnDfs,$btnMak,$btnBoot,$btnCompare,$btnDPre,$btnDClose)
 $btnStop.Enabled = $false
 
 # --- server grid
@@ -704,14 +965,14 @@ $colStage = New-Object Windows.Forms.DataGridViewComboBoxColumn
 $colStage.Name = 'Stage'; $colStage.HeaderText = 'Stage'; $colStage.FillWeight = 40; $colStage.FlatStyle = 'Flat'
 $colStage.Items.AddRange([object[]]$Stages)
 [void]$grid.Columns.Add($colStage)
-foreach ($c in @(@('IP',30,$false), @('Notes',120,$false))) {
+foreach ($c in @(@('IP',30,$false), @('LastActivity',55,$true), @('Notes',110,$false))) {
     $col = New-Object Windows.Forms.DataGridViewTextBoxColumn
     $col.Name = $c[0]; $col.HeaderText = $c[0]; $col.FillWeight = $c[1]; $col.ReadOnly = $c[2]
     [void]$grid.Columns.Add($col)
 }
 $grid.Add_CurrentCellDirtyStateChanged({ if ($grid.IsCurrentCellDirty) { [void]$grid.CommitEdit('CurrentCellChange') } })
 $grid.Add_DataError({ $_.ThrowException = $false })
-$grid.Add_CellValueChanged({ Update-Summary })
+$grid.Add_CellValueChanged({ Update-Summary; $script:Dirty = $true })
 $grid.Add_CellFormatting({
     param($s, $e)
     if ($e.RowIndex -lt 0 -or $grid.Columns[$e.ColumnIndex].Name -ne 'Stage') { return }
@@ -779,6 +1040,9 @@ $statusStrip = New-Object Windows.Forms.StatusStrip
 $status = New-Object Windows.Forms.ToolStripStatusLabel
 $status.Text = "Ready"
 [void]$statusStrip.Items.Add($status)
+$spring = New-Object Windows.Forms.ToolStripStatusLabel; $spring.Spring = $true
+$saved = New-Object Windows.Forms.ToolStripStatusLabel; $saved.Text = 'Changes save automatically'; $saved.ForeColor = [Drawing.Color]::DimGray
+[void]$statusStrip.Items.Add($spring); [void]$statusStrip.Items.Add($saved)
 
 $form.Controls.Add($split)
 $form.Controls.Add($bar)
@@ -795,7 +1059,65 @@ $btnPre.Add_Click({    Start-Task -Name 'Pre-Check'           -Remote $SB_PreChe
 $btnDeep.Add_Click({   Start-Task -Name 'Deep Health'         -Remote $SB_DeepHealth })
 $btnCfg.Add_Click({    Start-Task -Name 'Config Export'       -Remote $SB_Config -Post $Post_Config })
 $btnPost.Add_Click({   Start-Task -Name 'Post-Upgrade Check'  -Remote $SB_PostUpgrade -RemoteArgs @([string]$Cfg.TargetOS) })
-$btnConn.Add_Click({   Start-Task -Name "Who's Connected"     -Remote $SB_Sessions })
+$btnConn.Add_Click({   Start-Task -Name "Who's Connected"     -Remote $SB_Sessions -RemoteArgs @([bool]$Cfg.ShowOpenFileNames) })
+$btnTop.Add_Click({    Start-Task -Name 'Top Errors'          -Remote $SB_TopErrors })
+$btnBoot.Add_Click({   Start-Task -Name 'Boot Check'          -Remote $SB_BootCheck })
+$btnRestore.Add_Click({
+    $p = [Microsoft.VisualBasic.Interaction]::InputBox("Attach the snapshot disk(s) first (on the server: ngtcli > ssr attach-disk).`n`nThen enter snapshot drive = live drive, for example:`n   Z=D`n   Z=D, G=F", 'Restore Compare', 'Z=D')
+    if ($p -notmatch '=') { return }
+    Start-Task -Name 'Restore Compare' -Remote $SB_RestoreCompare -RemoteArgs @($p)
+})
+$btnCompare.Add_Click({
+    $sel = Get-SelectedServers
+    if (-not $sel.Count) { [void][Windows.Forms.MessageBox]::Show('Tick at least one server first.'); return }
+    $rows = @(Compare-ConfigSnapshots $sel)
+    Show-Results $rows 'Compare Config'; Record-Results $rows 'Compare Config'
+    Write-Log "Compare Config finished (oldest vs newest Export Config per server)"
+})
+$btnVmw.Add_Click({
+    $sel = Get-SelectedServers
+    if (-not $sel.Count) { [void][Windows.Forms.MessageBox]::Show('Tick at least one server first.'); return }
+    if (Confirm-Change 'Remove VMware Tools' "Uninstall VMware Tools from:`n`n$($sel -join "`n")`n`nThe server is NOT restarted. Users are not affected until it restarts.`nContinue?") {
+        Start-Task -Name 'Remove VMware Tools' -Remote $SB_RemoveVMwareTools
+    }
+})
+$btnRestart.Add_Click({
+    $sel = Get-SelectedServers
+    if (-not $sel.Count) { [void][Windows.Forms.MessageBox]::Show('Tick at least one server first.'); return }
+    $status.Text = 'Checking open documents...'; [Windows.Forms.Application]::DoEvents()
+    $cs = @{}; if ($script:Cred) { $cs.Credential = $script:Cred }
+    $counts = @(Invoke-Command -ComputerName $sel @cs -ErrorAction SilentlyContinue -ScriptBlock {
+        [pscustomobject]@{
+            Docs  = @(Get-SmbOpenFile -ErrorAction SilentlyContinue | Where-Object { $_.ClientUserName -notlike '*$' -and $_.Path -match '\.\w{2,5}$' }).Count
+            Users = @(Get-SmbSession -ErrorAction SilentlyContinue | Where-Object { $_.ClientUserName -notlike '*$' }).Count
+        }
+    })
+    $status.Text = 'Ready'
+    $lines = foreach ($s in $sel) {
+        $c = $counts | Where-Object { $_.PSComputerName -eq $s } | Select-Object -First 1
+        if ($c) { "$s :  $($c.Docs) open document(s), $($c.Users) user session(s)" } else { "$s :  could not check" }
+    }
+    if (Confirm-Change 'Restart servers' "RESTART these servers now?`n`n$($lines -join "`n")`n`nUsers lose unsaved work in open documents.`nThe app waits for each server to come back (up to 60 min), then runs Boot Check.") {
+        Start-Task -Name 'Restart + Verify' -Local $LB_Restart -LocalArgs @($SB_BootCheck.ToString())
+    }
+})
+$btnDfs.Add_Click({
+    $sel = Get-SelectedServers
+    if (-not $sel.Count) { [void][Windows.Forms.MessageBox]::Show('Tick at least one server first.'); return }
+    if (Confirm-Change 'Start DFS' "Start the DFS Namespace and DFS Replication services (only if they are set to Automatic and stopped) on:`n`n$($sel -join "`n")`n`nContinue?") {
+        Start-Task -Name 'Start DFS' -Remote $SB_StartDfs
+    }
+})
+$btnMak.Add_Click({
+    $sel = Get-SelectedServers
+    if (-not $sel.Count) { [void][Windows.Forms.MessageBox]::Show('Tick at least one server first.'); return }
+    $k = [Microsoft.VisualBasic.Interaction]::InputBox("Install this MAK and activate:`n`n$($sel -join "`n")`n`nKey (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX). It is not saved anywhere.", 'Activate (MAK)', '')
+    $k = $k.Trim().ToUpper()
+    if (-not $k) { return }
+    if ($k -notmatch '^([A-Z0-9]{5}-){4}[A-Z0-9]{5}$') { [void][Windows.Forms.MessageBox]::Show('That does not look like a product key (5 groups of 5).'); return }
+    Start-Task -Name 'Activate (MAK)' -Remote $SB_ActivateMak -RemoteArgs @($k)
+    $k = $null
+})
 $btnLeft.Add_Click({   Start-Task -Name 'Leftover Software'   -Remote $SB_Leftovers })
 $btnReport.Add_Click({ try { New-Report } catch { Write-Log "Report error: $_" } })
 $btnDPre.Add_Click({   Start-Task -Name 'Decom Pre-Check'     -Local $LB_DecomPre -Post $Post_DecomPre })
@@ -815,7 +1137,7 @@ $btnAdd.Add_Click({
     $added = 0
     foreach ($n in $names) {
         if ($n -in $existing) { Write-Log "$n is already in the list"; continue }
-        [void]$grid.Rows.Add($false, $n, 'Upgrade', 'No', 'Not started', '', ''); $existing += $n; $added++
+        [void]$grid.Rows.Add($false, $n, 'Upgrade', 'No', 'Not started', '', '', ''); $existing += $n; $added++
     }
     Save-Servers; Write-Log "Added $added server(s). Set the Action column for each one."
 })
@@ -847,12 +1169,15 @@ $btnSign.Add_Click({
     Write-Log "Signed in as $($c.UserName)$(if ($valid -eq $null) { ' (could not verify with the domain - checks will show if it fails)' })"
     Update-Who
 })
-$btnSave.Add_Click({ Save-Servers; Write-Log "Saved $ServerFile" })
 $btnOpen.Add_Click({ Start-Process explorer.exe $OutRoot })
 
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 1000
 $timer.Add_Tick({
+    if ($script:Dirty -and -not $grid.IsCurrentCellInEditMode) {
+        $script:Dirty = $false
+        try { Save-Servers; $saved.Text = "All changes saved $(Get-Date -Format 'h:mm:ss tt')" } catch { $saved.Text = "Save failed: $_"; $script:Dirty = $true }
+    }
     if (-not $script:Job) { return }
     $j = $script:Job
     $kids = @($j.ChildJobs)
@@ -879,6 +1204,7 @@ $timer.Add_Tick({
         }
     }
     Show-Results $rows $script:TaskName
+    Record-Results $rows $script:TaskName
     Write-Log "$($script:TaskName) finished"
     $status.Text = "Ready - last run: $($script:TaskName) at $(Get-Date -Format HH:mm)"
     Set-Busy $false
